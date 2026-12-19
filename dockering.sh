@@ -27,7 +27,7 @@ need_compose() { [[ ${#DC[@]} -gt 0 ]] || die "docker compose not found"; }
 
 dc() { # dc <file> <args...>
     local file=$1; shift
-    "${DC[@]}" -f "$file" --project-directory "$(dirname "$file")" "$@"
+    "${DC[@]}" -f "$file" --project-directory "$(dirname "$file")" "$@" </dev/null
 }
 
 # --- managed list helpers ---------------------------------------------------
