@@ -15,6 +15,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LIST_FILE="${DOCKERING_LIST:-$SCRIPT_DIR/managed.list}"
 
 die() { echo "error: $*" >&2; exit 1; }
+# Problems go to stderr; every warning is self-contained (names the compose file).
+warn() { echo "WARNING: $*" >&2; }
 
 # --- docker compose command (v2 plugin preferred, v1 fallback) ---------------
 if docker compose version >/dev/null 2>&1; then
@@ -109,12 +111,26 @@ cmd_update() {
     local f rc=0
     while IFS= read -r f; do
         echo "=== Updating $f"
-        [[ -f $f ]] || { echo "missing file, skipping" >&2; rc=1; continue; }
-        dc "$f" pull --ignore-buildable 2>/dev/null || dc "$f" pull || { rc=1; continue; }
+        [[ -f $f ]] || { warn "$f: compose file is missing, skipped"; rc=1; continue; }
+        dc "$f" pull --ignore-buildable 2>/dev/null || dc "$f" pull \
+            || { warn "$f: pull failed, not updated"; rc=1; continue; }
         # --build only matters for services with a build: section; harmless otherwise
-        dc "$f" up -d --build --remove-orphans || rc=1
+        dc "$f" up -d --build --remove-orphans || { warn "$f: up -d failed"; rc=1; }
     done < <(resolve_targets "${1:-all}")
     return $rc
+}
+
+# Fill RUNNING with the running services of <file>. On failure warn and return 1.
+running_services() {
+    local out err
+    RUNNING=()
+    if ! out=$(dc "$1" ps --services --status running 2>/dev/null); then
+        err=$(dc "$1" ps --services --status running 2>&1 >/dev/null | head -n3 | tr '\n' ' ')
+        warn "$1: cannot query docker compose: ${err:-unknown error}"
+        return 1
+    fi
+    [[ -n $out ]] && mapfile -t RUNNING <<<"$out"
+    return 0
 }
 
 # Print the first version line of a command inside a container, or nothing.
@@ -145,14 +161,13 @@ cmd_versions() {
     local f svc
     while IFS= read -r f; do
         echo "=== $f"
-        [[ -f $f ]] || { echo "  missing file"; continue; }
-        local -a running
-        mapfile -t running < <(dc "$f" ps --services --status running 2>/dev/null)
-        if [[ ${#running[@]} -eq 0 ]]; then
+        [[ -f $f ]] || { echo "  missing file"; warn "$f: compose file is missing"; continue; }
+        running_services "$f" || continue
+        if [[ ${#RUNNING[@]} -eq 0 ]]; then
             echo "  not running"
             continue
         fi
-        for svc in "${running[@]}"; do
+        for svc in "${RUNNING[@]}"; do
             local line="" sw v
             for sw in nginx apache php; do
                 v=$(version_of "$f" "$svc" "$sw")
@@ -225,12 +240,14 @@ nvd_query() {
     return 1
 }
 
-print_audit() { # print_audit <svc> <sw> <version>
+print_audit() { # print_audit <file> <svc> <sw> <version>
+    local file=$1; shift
     local svc=$1 sw=$2 ver=$3 rc=0 cache
     cache="$NVD_CACHE_DIR/${sw}_${ver}.json"
     nvd_query "$sw" "$ver" || rc=$?
     if (( rc == 1 )); then
         printf '  %-20s %-7s %-10s could not query NVD\n' "$svc" "$sw" "$ver"
+        warn "$file: service $svc: $sw $ver could not be checked, NVD query failed (offline? rate limit?)"
         return
     fi
     local total crit high med low
@@ -241,7 +258,10 @@ print_audit() { # print_audit <svc> <sw> <version>
          (map(select(.sev=="MEDIUM"))|length),
          (map(select(.sev=="LOW"))|length)] | @tsv' "$cache")
     local stale=""
-    (( rc == 2 )) && stale="  (NVD query failed, showing cached data)"
+    if (( rc == 2 )); then
+        stale="  (NVD query failed, showing cached data)"
+        warn "$file: service $svc: NVD query for $sw $ver failed, result below is from an outdated cache"
+    fi
     if (( total == 0 )); then
         printf '  %-20s %-7s %-10s no known CVEs%s\n' "$svc" "$sw" "$ver" "$stale"
         return
@@ -249,6 +269,13 @@ print_audit() { # print_audit <svc> <sw> <version>
     printf '  %-20s %-7s %-10s CRITICAL %d  HIGH %d  MEDIUM %d  LOW %d  (%d CVEs)%s\n' \
         "$svc" "$sw" "$ver" "$crit" "$high" "$med" "$low" "$total" "$stale"
     local n=$(( crit + high )) shown=10
+    {
+        echo "WARNING: $file: service $svc: $sw $ver has $total known CVEs (CRITICAL $crit, HIGH $high, MEDIUM $med, LOW $low)"
+        jq -r --argjson max "$shown" \
+            '[.[] | select(.sev=="CRITICAL" or .sev=="HIGH")][:$max][]
+             | "    \(.id)  \(.score)  \(.sev)"' "$cache"
+        (( n > shown )) && echo "    ... and $((n - shown)) more critical/high"
+    } >&2
     jq -r --argjson max "$shown" \
         '[.[] | select(.sev=="CRITICAL" or .sev=="HIGH")][:$max][]
          | "      \(.id)  \(.score)  \(.sev)"' "$cache"
@@ -262,20 +289,19 @@ cmd_audit() {
     local f svc
     while IFS= read -r f; do
         echo "=== $f"
-        [[ -f $f ]] || { echo "  missing file"; continue; }
-        local -a running
-        mapfile -t running < <(dc "$f" ps --services --status running 2>/dev/null)
-        if [[ ${#running[@]} -eq 0 ]]; then
+        [[ -f $f ]] || { echo "  missing file"; warn "$f: compose file is missing"; continue; }
+        running_services "$f" || continue
+        if [[ ${#RUNNING[@]} -eq 0 ]]; then
             echo "  not running"
             continue
         fi
-        for svc in "${running[@]}"; do
+        for svc in "${RUNNING[@]}"; do
             local sw v found=0
             for sw in nginx apache php; do
                 v=$(plain_version "$(version_of "$f" "$svc" "$sw")")
                 [[ -n $v ]] || continue
                 found=1
-                print_audit "$svc" "$sw" "$v"
+                print_audit "$f" "$svc" "$sw" "$v"
             done
             (( found )) || printf '  %-20s none of nginx/apache/php found\n' "$svc"
         done
