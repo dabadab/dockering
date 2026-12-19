@@ -6,6 +6,7 @@
 #   dockering.sh list                list managed compose files
 #   dockering.sh update [<n|path>|all]  pull + recreate one (by number or path) or all
 #   dockering.sh versions [<n|path>|all]  show nginx/apache/php versions in running services
+#   dockering.sh audit [<n|path>|all]  check those versions for known CVEs (NVD, needs curl+jq)
 #   dockering.sh remove <n|path>     remove an entry from the managed list
 
 set -uo pipefail
@@ -162,13 +163,137 @@ cmd_versions() {
     done < <(resolve_targets "${1:-all}")
 }
 
-usage() { sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# --- vulnerability audit (NVD) ----------------------------------------------
+NVD_URL="${NVD_URL:-https://services.nvd.nist.gov/rest/json/cves/2.0}"
+NVD_CACHE_DIR="${NVD_CACHE_DIR:-$SCRIPT_DIR/.cache/nvd}"
+NVD_CACHE_MIN=60
+NVD_LAST_CALL=0
+
+plain_version() { grep -oE '[0-9]+(\.[0-9]+)+' <<<"$1" | head -n1; }
+
+# CPE without version: the version is passed as a range so NVD evaluates the
+# affected-version ranges (a versioned virtualMatchString alone also matches
+# CVEs whose CPE has a wildcard version).
+cpe_of() { # cpe_of <nginx|apache|php>
+    case $1 in
+        nginx)  echo "cpe:2.3:a:f5:nginx";;
+        apache) echo "cpe:2.3:a:apache:http_server";;
+        php)    echo "cpe:2.3:a:php:php";;
+    esac
+}
+
+# Fill the cache file for <product> <version> unless it is fresh.
+# Return: 0 fresh/updated, 2 query failed but a stale cache is used, 1 failed.
+nvd_query() {
+    local sw=$1 ver=$2
+    local cache="$NVD_CACHE_DIR/${sw}_${ver}.json"
+    mkdir -p "$NVD_CACHE_DIR"
+    if [[ -f $cache && -n $(find "$cache" -mmin -"$NVD_CACHE_MIN" 2>/dev/null) ]]; then
+        return 0
+    fi
+
+    # Without an API key NVD allows 5 requests / 30 s: keep a safe distance.
+    if [[ -z ${NVD_API_KEY:-} ]]; then
+        local wait=$(( NVD_LAST_CALL + 7 - $(date +%s) ))
+        (( NVD_LAST_CALL > 0 && wait > 0 )) && sleep "$wait"
+    fi
+    NVD_LAST_CALL=$(date +%s)
+
+    local -a hdr=()
+    [[ -n ${NVD_API_KEY:-} ]] && hdr=(-H "apiKey: $NVD_API_KEY")
+    local raw tmp
+    tmp=$(mktemp)
+    if raw=$(curl -fsS -m 60 "${hdr[@]}" -G "$NVD_URL" \
+                --data-urlencode "virtualMatchString=$(cpe_of "$sw")" \
+                --data-urlencode "versionStart=$ver" -d versionStartType=including \
+                --data-urlencode "versionEnd=$ver" -d versionEndType=including \
+                --data-urlencode "resultsPerPage=2000" 2>/dev/null) &&
+       jq -e '
+         [ .vulnerabilities[]?.cve
+           | select(.vulnStatus != "Rejected")
+           | (first(.metrics.cvssMetricV31[]?, .metrics.cvssMetricV30[]?,
+                    .metrics.cvssMetricV2[]?) // {}) as $m
+           | { id: .id,
+               score: ($m.cvssData.baseScore // 0),
+               sev: (($m.cvssData.baseSeverity // $m.baseSeverity // "UNKNOWN") | ascii_upcase) } ]
+         | sort_by(-.score)' <<<"$raw" >"$tmp" 2>/dev/null; then
+        mv "$tmp" "$cache"
+        return 0
+    fi
+    rm -f "$tmp"
+    [[ -f $cache ]] && return 2
+    return 1
+}
+
+print_audit() { # print_audit <svc> <sw> <version>
+    local svc=$1 sw=$2 ver=$3 rc=0 cache
+    cache="$NVD_CACHE_DIR/${sw}_${ver}.json"
+    nvd_query "$sw" "$ver" || rc=$?
+    if (( rc == 1 )); then
+        printf '  %-20s %-7s %-10s could not query NVD\n' "$svc" "$sw" "$ver"
+        return
+    fi
+    local total crit high med low
+    read -r total crit high med low < <(jq -r '
+        [length,
+         (map(select(.sev=="CRITICAL"))|length),
+         (map(select(.sev=="HIGH"))|length),
+         (map(select(.sev=="MEDIUM"))|length),
+         (map(select(.sev=="LOW"))|length)] | @tsv' "$cache")
+    local stale=""
+    (( rc == 2 )) && stale="  (NVD query failed, showing cached data)"
+    if (( total == 0 )); then
+        printf '  %-20s %-7s %-10s no known CVEs%s\n' "$svc" "$sw" "$ver" "$stale"
+        return
+    fi
+    printf '  %-20s %-7s %-10s CRITICAL %d  HIGH %d  MEDIUM %d  LOW %d  (%d CVEs)%s\n' \
+        "$svc" "$sw" "$ver" "$crit" "$high" "$med" "$low" "$total" "$stale"
+    local n=$(( crit + high )) shown=10
+    jq -r --argjson max "$shown" \
+        '[.[] | select(.sev=="CRITICAL" or .sev=="HIGH")][:$max][]
+         | "      \(.id)  \(.score)  \(.sev)"' "$cache"
+    (( n > shown )) && echo "      ... and $((n - shown)) more critical/high"
+}
+
+cmd_audit() {
+    need_compose
+    command -v curl >/dev/null || die "curl is required for audit"
+    command -v jq   >/dev/null || die "jq is required for audit"
+    local f svc
+    while IFS= read -r f; do
+        echo "=== $f"
+        [[ -f $f ]] || { echo "  missing file"; continue; }
+        local -a running
+        mapfile -t running < <(dc "$f" ps --services --status running 2>/dev/null)
+        if [[ ${#running[@]} -eq 0 ]]; then
+            echo "  not running"
+            continue
+        fi
+        for svc in "${running[@]}"; do
+            local sw v found=0
+            for sw in nginx apache php; do
+                v=$(plain_version "$(version_of "$f" "$svc" "$sw")")
+                [[ -n $v ]] || continue
+                found=1
+                print_audit "$svc" "$sw" "$v"
+            done
+            (( found )) || printf '  %-20s none of nginx/apache/php found\n' "$svc"
+        done
+    done < <(resolve_targets "${1:-all}")
+    echo
+    echo "Note: matches are based on upstream version numbers from NVD. Distro images"
+    echo "(Debian/Ubuntu) backport security fixes without changing the version, so"
+    echo "results can over-report. Results are cached for ${NVD_CACHE_MIN} minutes."
+}
+
+usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 case ${1:-} in
     enlist)   shift; cmd_enlist "$@";;
     list)     cmd_list;;
     update)   shift; cmd_update "$@";;
     versions) shift; cmd_versions "$@";;
+    audit)    shift; cmd_audit "$@";;
     remove)   shift; cmd_remove "$@";;
     -h|--help|help|"") usage;;
     *) usage; exit 1;;
