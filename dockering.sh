@@ -8,6 +8,8 @@
 #   dockering.sh versions [<n|path>|all]  show nginx/apache/php versions in running services
 #   dockering.sh audit [<n|path>|all]  check those versions for known CVEs (NVD, needs curl+jq)
 #   dockering.sh remove <n|path>     remove an entry from the managed list
+#
+# Problems are written to stderr; exit status is 1 if any were reported, else 0.
 
 set -uo pipefail
 
@@ -16,7 +18,9 @@ LIST_FILE="${DOCKERING_LIST:-$SCRIPT_DIR/managed.list}"
 
 die() { echo "error: $*" >&2; exit 1; }
 # Problems go to stderr; every warning is self-contained (names the compose file).
-warn() { echo "WARNING: $*" >&2; }
+# Every warning counts as a problem; the script exits 1 if there was any.
+PROBLEMS=0
+warn() { echo "WARNING: $*" >&2; PROBLEMS=$((PROBLEMS+1)); }
 
 # --- docker compose command (v2 plugin preferred, v1 fallback) ---------------
 if docker compose version >/dev/null 2>&1; then
@@ -269,6 +273,7 @@ print_audit() { # print_audit <file> <svc> <sw> <version>
     printf '  %-20s %-7s %-10s CRITICAL %d  HIGH %d  MEDIUM %d  LOW %d  (%d CVEs)%s\n' \
         "$svc" "$sw" "$ver" "$crit" "$high" "$med" "$low" "$total" "$stale"
     local n=$(( crit + high )) shown=10
+    PROBLEMS=$((PROBLEMS+1))
     {
         echo "WARNING: $file: service $svc: $sw $ver has $total known CVEs (CRITICAL $crit, HIGH $high, MEDIUM $med, LOW $low)"
         jq -r --argjson max "$shown" \
@@ -312,7 +317,7 @@ cmd_audit() {
     echo "results can over-report. Results are cached for ${NVD_CACHE_MIN} minutes."
 }
 
-usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 case ${1:-} in
     enlist)   shift; cmd_enlist "$@";;
@@ -321,6 +326,8 @@ case ${1:-} in
     versions) shift; cmd_versions "$@";;
     audit)    shift; cmd_audit "$@";;
     remove)   shift; cmd_remove "$@";;
-    -h|--help|help|"") usage;;
+    -h|--help|help|"") usage; exit 0;;
     *) usage; exit 1;;
 esac
+# Exit status: 0 = all OK, 1 = at least one problem was reported on stderr.
+(( PROBLEMS == 0 ))
